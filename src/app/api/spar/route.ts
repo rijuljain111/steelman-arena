@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { callGeminiJson } from "@/lib/gemini";
+import { callGeminiJson, MissingApiKeyError } from "@/lib/gemini";
 import { checkRateLimit } from "@/lib/rateLimit";
 import type {
   MatchVerdict,
@@ -73,6 +73,9 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const userApiKey = req.headers.get("x-gemini-api-key") || "";
+  const userModel = req.headers.get("x-gemini-model") || undefined;
+
   const personaDesc = PERSONA_PROMPTS[body.persona] ?? PERSONA_PROMPTS.judge;
   const intensityDesc =
     INTENSITY_PROMPTS[body.intensity] ?? INTENSITY_PROMPTS.tough;
@@ -101,6 +104,8 @@ export async function POST(req: NextRequest) {
         steelmanHint: string;
         scores: SparScores;
       }>({
+        apiKey: userApiKey,
+        model: userModel,
         systemInstruction: `${personaDesc} ${intensityDesc}
 Return ONLY valid JSON with exact keys:
 - "counterArgument": One sharp, steelmanned counter-argument (2-4 sentences, no fluff).
@@ -146,6 +151,8 @@ Return ONLY valid JSON with exact keys:
         .join("\n\n");
 
       const verdict = await callGeminiJson<MatchVerdict>({
+        apiKey: userApiKey,
+        model: userModel,
         systemInstruction: `${personaDesc} You are now stepping back as an impartial Arena Referee.
 Return ONLY valid JSON with exact keys:
 - "outcome": Exactly one of "Debate Winner", "Split Decision", or "Needs Stronger Evidence".
@@ -167,9 +174,7 @@ Return ONLY valid JSON with exact keys:
   } catch (err) {
     const message =
       err instanceof Error ? err.message : "Unexpected server error.";
-    const status = message.includes("GEMINI_API_KEY is not configured")
-      ? 500
-      : 502;
+    const status = err instanceof MissingApiKeyError ? 401 : 502;
     return NextResponse.json({ error: message }, { status });
   }
 }

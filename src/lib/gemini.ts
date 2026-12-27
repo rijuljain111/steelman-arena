@@ -14,68 +14,91 @@ interface GeminiResponse {
 }
 
 export interface CallGeminiOptions {
+  apiKey?: string;
+  model?: string;
   systemInstruction: string;
   prompt: string;
   temperature?: number;
 }
 
+export class MissingApiKeyError extends Error {
+  constructor() {
+    super(
+      "Please enter your own Google Gemini API key using the 'Add Gemini Key' button in the bottom-right corner."
+    );
+    this.name = "MissingApiKeyError";
+  }
+}
+
 /**
- * Server-only helper to call Google Gemini with GEMINI_API_KEY.
+ * BYOK server helper: calls Google Gemini exclusively with the visitor's own API key.
+ * Never falls back to any server/owner GEMINI_API_KEY.
  */
 export async function callGeminiJson<T>({
+  apiKey,
+  model,
   systemInstruction,
   prompt,
   temperature = 0.5,
 }: CallGeminiOptions): Promise<T> {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === "your_gemini_api_key_here") {
-    throw new Error(
-      "GEMINI_API_KEY is not configured. Add it to .env.local (local) or Vercel Environment Variables (production)."
-    );
+  const key = (apiKey ?? "").trim();
+  if (!key) {
+    throw new MissingApiKeyError();
   }
 
-  const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const normalized = (model || "gemini-3.5-flash").trim().replace(/^models\//, "");
+  const candidates =
+    normalized === "gemini-3.5-flash"
+      ? ["gemini-3.5-flash", "3.5-flash"]
+      : normalized === "3.5-flash"
+        ? ["3.5-flash", "gemini-3.5-flash"]
+        : [normalized];
 
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: {
-        parts: [{ text: systemInstruction }],
-      },
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature,
-        maxOutputTokens: 1500,
-        responseMimeType: "application/json",
-      },
-    }),
-  });
+  let lastErr: Error = new Error("Gemini request failed.");
+  for (const cand of candidates) {
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      cand
+    )}:generateContent?key=${encodeURIComponent(key)}`;
 
-  const data = (await response.json()) as GeminiResponse;
-  if (!response.ok) {
-    throw new Error(
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: {
+          parts: [{ text: systemInstruction }],
+        },
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: {
+          temperature,
+          maxOutputTokens: 1500,
+          responseMimeType: "application/json",
+        },
+      }),
+    });
+
+    const data = (await response.json()) as GeminiResponse;
+    if (response.ok) {
+      const rawText = data.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text ?? "")
+        .join("")
+        .trim();
+
+      if (!rawText) throw new Error("Gemini returned an empty response.");
+
+      const cleaned = rawText
+        .replace(/^```json\s*/i, "")
+        .replace(/^```\s*/i, "")
+        .replace(/\s*```$/i, "")
+        .trim();
+
+      return JSON.parse(cleaned) as T;
+    }
+
+    lastErr = new Error(
       data?.error?.message || `Gemini API error (${response.status})`
     );
+    if (response.status !== 404) throw lastErr;
   }
 
-  const rawText = data.candidates?.[0]?.content?.parts
-    ?.map((p) => p.text ?? "")
-    .join("")
-    .trim();
-
-  if (!rawText) {
-    throw new Error("Gemini returned an empty response.");
-  }
-
-  const cleaned = rawText
-    .replace(/^```json\s*/i, "")
-    .replace(/^```\s*/i, "")
-    .replace(/\s*```$/i, "")
-    .trim();
-
-  return JSON.parse(cleaned) as T;
+  throw lastErr;
 }
